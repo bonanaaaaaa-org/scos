@@ -21,7 +21,9 @@ concurrency:
 env:
   TERRAFORM_VERSION: 1.16.3
   SHELLCHECK_IMAGE: koalaman/shellcheck:v0.11.0
-  MINIO_IMAGE: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+  # MinIO stopped publishing public images (the quay.io tag now returns 401
+  # and Docker Hub has none); Chainguard's build, pinned by digest.
+  MINIO_IMAGE: cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56
 
 jobs:
   terraform:
@@ -136,6 +138,8 @@ jobs:
         # deploy-prod.yml passes `secrets: inherit`, so deploy.yml could read
         # any repository secret; a new one must be a deliberate change there.
         run: node infra/cloudflare/scripts/check-deploy-secrets.mjs
+      - name: Allow-list the secrets the teardown workflow reads
+        run: node infra/cloudflare/scripts/check-deploy-secrets.mjs .github/workflows/teardown-prod.yml
 
   worker-bundle:
     name: Worker bundle and deploy configuration

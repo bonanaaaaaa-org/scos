@@ -747,6 +747,19 @@ own explicit authorization.
 | 5   | Delete the R2 bucket `bonanaaaaaa-scos-ac4c2d32-tfstate` and its API token                                                                         | The bucket and the R2 key pair                                                                                                               | Re-creatable by hand ([one-time bootstrap](deployment-pipeline.md#the-state-bucket-one-time-bootstrap))      |
 | 6   | Delete **only the deployment's** GitHub secrets and variables (named below), and revoke the PlanetScale service token and the Cloudflare API token | The pipeline's ability to provision anything                                                                                                 | Re-creatable; re-doing it is the [operator checklist](deployment-pipeline.md#operator-checklist)             |
 
+Steps 1 and 2 can run in GitHub Actions instead of from an operator's
+machine: the manual **`Teardown Prod`** workflow (`teardown-prod.yml`) runs
+them in order with the `prod` environment's own Cloudflare token and R2 key
+pair, so no local Wrangler login or state credentials are needed. Dispatch it
+on `main` and type `delete scos-api and its Hyperdrive` into its `confirm`
+input. It refuses to start while `Deploy Prod` is active or running (step 0),
+backs up the state first, skips a Worker that is already gone, and fails
+unless the Terraform state is empty at the end. It does not touch steps 3-6:
+
+```sh
+gh workflow run teardown-prod.yml --ref main -f confirm="delete scos-api and its Hyperdrive"
+```
+
 Order matters: 1 before 2 (the Worker would otherwise point at a deleted
 Hyperdrive configuration), 2 before 3 (Terraform needs no database, but
 destroying it afterwards leaves the Hyperdrive origin pointing at nothing),
