@@ -1,0 +1,229 @@
+name: Teardown Prod
+
+# Manual, one-way removal of the Cloudflare side of the prod deployment:
+# teardown steps 1 and 2 of docs/hosted-demonstration.md#teardown, in that
+# order. Step 1 deletes the Worker (wrangler delete); step 2 destroys the
+# Terraform root (the Hyperdrive configuration and both stored PlanetScale
+# role credentials). It never touches PlanetScale (step 3, the only step that
+# stops billing, is `pscale database delete`, run by an operator), the R2
+# state object or bucket (steps 4-5), or any GitHub secret or variable
+# (step 6).
+#
+# Guards, all checked before anything is removed:
+# - dispatched on main, with the `confirm` input typed exactly;
+# - Deploy Prod is disabled (it recreates whatever is missing, so a deploy
+#   after this would put the Worker and Hyperdrive back) and none of its runs
+#   is active;
+# - the state is backed up first (state-backup.sh), so the credentials it
+#   held survive in state-backups/ until step 4.
+# Re-running is safe: a missing Worker is skipped and a destroy of an empty
+# state is a no-op.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "delete scos-api and its Hyperdrive" to remove the prod Worker and Hyperdrive configuration. This cannot be undone.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: 1.16.3
+  WORKER_NAME: scos-api
+  CONFIRMATION: delete scos-api and its Hyperdrive
+
+jobs:
+  preflight:
+    name: Check ref, confirmation and Deploy Prod
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    steps:
+      - name: Require main and the typed confirmation
+        env:
+          REF: ${{ github.ref }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "${REF}" != "refs/heads/main" ]; then
+            echo "::error::The teardown runs only from main, not ${REF}."
+            exit 1
+          fi
+          if [ "${CONFIRM}" != "${CONFIRMATION}" ]; then
+            echo "::error::The confirm input must be exactly: ${CONFIRMATION}"
+            exit 1
+          fi
+      - name: Require Deploy Prod to be disabled and idle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if ! state="$(gh api "repos/${REPOSITORY}/actions/workflows/deploy-prod.yml" --jq '.state')"; then
+            echo "::error::Could not read the Deploy Prod workflow (deploy-prod.yml)."
+            exit 1
+          fi
+          if [ "${state}" = "active" ]; then
+            echo "::error::Deploy Prod is active, so the next push to main would redeploy what this removes. Run 'gh workflow disable deploy-prod.yml' first."
+            exit 1
+          fi
+          for status in requested queued pending waiting in_progress; do
+            if ! count="$(gh api "repos/${REPOSITORY}/actions/workflows/deploy-prod.yml/runs?status=${status}&per_page=1" --jq '.total_count')"; then
+              echo "::error::Could not read Deploy Prod workflow runs (deploy-prod.yml)."
+              exit 1
+            fi
+            if [ "${count}" -gt 0 ]; then
+              echo "::error::A Deploy Prod run is ${status}. Wait for it to finish, then dispatch this workflow again."
+              exit 1
+            fi
+          done
+
+  teardown:
+    name: Delete the Worker, then destroy Terraform
+    needs: preflight
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: prod
+    permissions:
+      contents: read
+    # Shared with the deploy job and the bootstrap: never alongside either.
+    concurrency:
+      group: planetscale-prod
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      TF_DIR: infra/cloudflare
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_ENDPOINT: ${{ vars.TF_STATE_ENDPOINT }}
+      TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+      TF_STATE_WORKSPACE_PREFIX: ${{ vars.TF_STATE_WORKSPACE_PREFIX }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # The lockfile-pinned Wrangler (@scos/api) deletes the Worker.
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.4.2
+          run_install: false
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.15.0
+          cache: pnpm
+      - name: Install frozen dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Initialize Terraform against the R2 state
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: infra/cloudflare/scripts/backend-init.sh "$TF_DIR"
+      - name: Back up the current state
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: infra/cloudflare/scripts/state-backup.sh backup "teardown-run${GITHUB_RUN_ID}"
+
+      # Step 1 before step 2: the Worker would otherwise keep serving through
+      # a deleted Hyperdrive binding.
+      - name: Delete the Worker (step 1)
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set -euo pipefail
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/services/${WORKER_NAME}")
+          case $status in
+            200)
+              # No --force: a Worker that others depend on stops the run here.
+              ./node_modules/.bin/wrangler delete --name "$WORKER_NAME"
+              echo "- Deleted the Worker \`$WORKER_NAME\`." >>"$GITHUB_STEP_SUMMARY"
+              ;;
+            404)
+              echo "::notice title=Worker already gone::$WORKER_NAME does not exist in the account; nothing to delete."
+              echo "- The Worker \`$WORKER_NAME\` was already gone." >>"$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "::error::Could not check whether $WORKER_NAME exists (HTTP $status)."
+              exit 1
+              ;;
+          esac
+
+      # Destroy needs values for the required variables but uses none of them
+      # to find what to delete; the placeholders only pass validation.
+      - name: Terraform destroy plan (saved, never printed)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_environment: prod
+          TF_VAR_planetscale_host: unused.invalid
+          TF_VAR_hyperdrive_origin_user: unused
+        run: |
+          set -euo pipefail
+          umask 077
+          plan="$RUNNER_TEMP/destroy.tfplan"
+          log="$RUNNER_TEMP/destroy-plan.log"
+          if ! terraform -chdir="$TF_DIR" plan -destroy -input=false -lock-timeout=5m -no-color \
+            -out="$plan" >"$log" 2>&1; then
+            grep -E '^(Error|│|  on |Warning)' "$log" || tail -n 20 "$log"
+            exit 1
+          fi
+          rm -f "$log"
+          {
+            echo "### Terraform destroy plan"
+            echo '```'
+            terraform -chdir="$TF_DIR" show -json "$plan" |
+              jq -r '.resource_changes[]? | "\(.change.actions | join(",")) \(.address)"'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Terraform destroy (step 2)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          terraform -chdir="$TF_DIR" apply -input=false -lock-timeout=5m -no-color "$RUNNER_TEMP/destroy.tfplan"
+          rm -f "$RUNNER_TEMP/destroy.tfplan"
+          left=$(terraform -chdir="$TF_DIR" state list)
+          if [[ -n $left ]]; then
+            echo "::error::Resources are still in the state after the destroy:"
+            echo "$left"
+            exit 1
+          fi
+          echo "- Terraform state is empty: the Hyperdrive configuration and both stored credentials are gone." >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the saved plan
+        if: always()
+        run: rm -f "$RUNNER_TEMP/destroy.tfplan" "$RUNNER_TEMP/destroy-plan.log"
+      - name: Report what is left
+        run: |
+          {
+            echo "### Not done by this workflow"
+            echo "- PlanetScale database (step 3, the only step that stops billing)."
+            echo "- R2 state object, its backups and the bucket (steps 4-5)."
+            echo "- GitHub secrets and variables, and the API tokens (step 6)."
+            echo "See docs/hosted-demonstration.md#teardown."
+          } >>"$GITHUB_STEP_SUMMARY"

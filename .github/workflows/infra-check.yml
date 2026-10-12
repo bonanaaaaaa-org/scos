@@ -136,6 +136,8 @@ jobs:
         # deploy-prod.yml passes `secrets: inherit`, so deploy.yml could read
         # any repository secret; a new one must be a deliberate change there.
         run: node infra/cloudflare/scripts/check-deploy-secrets.mjs
+      - name: Allow-list the secrets the teardown workflow reads
+        run: node infra/cloudflare/scripts/check-deploy-secrets.mjs .github/workflows/teardown-prod.yml
 
   worker-bundle:
     name: Worker bundle and deploy configuration
